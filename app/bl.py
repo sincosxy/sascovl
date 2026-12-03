@@ -255,6 +255,18 @@ async def cancel_arrival(db: AsyncSession, container_id: int) -> Optional[str]:
     return None
 
 
+def client_can_cancel(order: CargoOrder) -> bool:
+    """Может ли клиент сам отменить заявку (нужны загруженные order.containers).
+
+    Нельзя, если хотя бы один неотменённый контейнер уже принят на терминал или стоит в рейсе:
+    дальше — только через оператора.
+    """
+    return not any(
+        not con.is_cancelled and (con.arrived_at or con.voyage_id)
+        for con in order.containers
+    )
+
+
 def missing_for_voyage(con: Container) -> list[str]:
     """Чего не хватает контейнеру для постановки в рейс: номер, пломба и поступление на терминал."""
     missing = []

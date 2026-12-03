@@ -7,7 +7,7 @@ from app.customer_routes import router as customer_router
 from app.containers_routes import router as containers_router
 from app.admin_routes import router as admin_router
 from app.db import engine, Base, get_db, dadatoken
-from sqlalchemy import select, delete , update
+from sqlalchemy import select, delete , update, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, joinedload
 from app.models import User, Counterparty, CargoOrder, UserRole, Port, TransportType, Equipment, Container, Company, CargoItem, Voyage
@@ -23,7 +23,7 @@ from io import BytesIO
 
 from app.bl import (
     notify_owner, notify_staff, notify_staff_about_seal, container_label, local_today,
-    sync_order_status, STATUS_IN_PROGRESS, STATUS_EXECUTING,
+    sync_order_status, STATUS_IN_PROGRESS, STATUS_EXECUTING, client_can_cancel,
 )
 from app.config import settings
 fit = settings.FIT
@@ -46,6 +46,7 @@ templates = Jinja2Templates(directory="app/templates")
 
 templates.env.filters["vlad_time"] = format_vladivostok_time
 templates.env.globals["today"] = local_today
+templates.env.globals["client_can_cancel"] = client_can_cancel
 
 app = FastAPI(title="CargoFlow API")#, dependencies=[Depends(verify_auth_cookie)])
 
@@ -976,10 +977,44 @@ async def cancel_order(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    # 1. Каскадно отменяем все связанные контейнеры этого заказа
+    # 1. Сначала помечаем невалидным сам заказ — только свой и ещё живой
+    order_query = (
+        update(CargoOrder)
+        .where(
+            CargoOrder.id == order_id,
+            CargoOrder.owner_id == current_user.id,
+            CargoOrder.is_valid == True
+        )
+        .values(is_valid=False)
+    )
+    result = await db.execute(order_query)
+    if result.rowcount == 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Заказ не найден, уже отменен или у вас нет прав"
+        )
+
+    # Контейнер уже на терминале или в рейсе — отмена только через оператора
+    locked = await db.execute(
+        select(Container.id).where(
+            Container.order_id == order_id,
+            Container.is_cancelled.isnot(True),
+            or_(Container.arrived_at.isnot(None), Container.voyage_id.isnot(None)),
+        ).limit(1)
+    )
+    if locked.first():
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Контейнер уже принят на терминал — отменить заявку можно только через оператора"
+        )
+
+    # 2. Каскадно отменяем контейнеры заказа. Уже отменённые оператором не трогаем,
+    #    чтобы не затереть его причину, дату и автора отмены.
     container_query = (
         update(Container)
-        .where(Container.order_id == order_id)
+        .where(Container.order_id == order_id, Container.is_cancelled.isnot(True))
         .values(
             is_cancelled=True,
             cancelled_by_id=current_user.id,
@@ -988,28 +1023,7 @@ async def cancel_order(
         )
     )
     await db.execute(container_query)
-    
-    # 2. Помечаем невалидным сам заказ
-    order_query = (
-        update(CargoOrder)
-        .where(
-            CargoOrder.id == order_id, 
-            CargoOrder.owner_id == current_user.id,
-            CargoOrder.is_valid == True
-        )
-        .values(is_valid=False)
-    )
-    
-    result = await db.execute(order_query)
-    
-    # Если живой заказ для этого пользователя не найден — откатываем транзакцию
-    if result.rowcount == 0:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, 
-            detail="Заказ не найден, уже отменен или у вас нет прав"
-        )
-        
+
     await db.commit()
     return HTMLResponse(status_code=200, content="")
 

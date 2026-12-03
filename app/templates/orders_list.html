@@ -117,6 +117,7 @@
                                 Просмотр
                             </button>
                         {% endif %}
+                        {% if client_can_cancel(order) %}
                         <button hx-post="/api/orders/{{ order.id }}/cancel" 
                                 hx-confirm="Вы уверены, что хотите отменить этот заказ?"
                                 hx-target="closest tr" 
@@ -125,6 +126,10 @@
                                 title="Отменить заказ">
                             🗑️
                         </button>
+                        {% else %}
+                        <span class="cursor-help opacity-60"
+                              title="Контейнер уже принят на терминал — отменить заявку можно только через оператора">🔒</span>
+                        {% endif %}
                     </td>
                 </tr>
                 <tr id="details-row-{{ order.id }}">
