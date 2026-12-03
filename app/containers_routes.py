@@ -25,7 +25,7 @@ router = APIRouter(
 )
 from app.bl import (
     missing_for_voyage, assign_containers_to_voyage, sync_order_status, BL_MODE_PER_CONTAINER, BL_MODE_PER_ORDER,
-    confirm_arrival, cancel_arrival, local_today,
+    confirm_arrival, cancel_arrival, local_today, port_letter, ROUTE_SKIP,
 )
 
 templates = Jinja2Templates(directory="app/templates")
@@ -38,7 +38,11 @@ CONTAINER_VIEWS = ("arrival", "active", "planned", "cancelled", "all")
 ROW_OPTIONS = (
     joinedload(Container.equipment),
     joinedload(Container.voyage),
-    joinedload(Container.order).joinedload(CargoOrder.owner).joinedload(User.company),
+    joinedload(Container.order).options(
+        joinedload(CargoOrder.owner).joinedload(User.company),
+        joinedload(CargoOrder.port_of_loading),
+        joinedload(CargoOrder.port_of_discharge),
+    ),
 )
 
 
@@ -49,29 +53,58 @@ def parse_date(value) -> Optional[date]:
         return None
 
 
+def direction_key(order: Optional[CargoOrder]) -> str:
+    """Ключ направления для группировки и фильтра: «pol_id-pod_id» или «none» (без заявки)."""
+    return f"{order.pol_id}-{order.pod_id}" if order else "none"
+
+
+def group_by_direction(containers, voyages) -> list[dict]:
+    """Раскладывает контейнеры по направлениям (маршрут заявки). У каждой группы — подходящие рейсы.
+
+    Порядок: сначала из Владивостока, затем остальные, по названию; «Без заявки» — в конце.
+    """
+    groups: dict[str, dict] = {}
+    for con in containers:
+        order = con.order
+        key = direction_key(order)
+        group = groups.get(key)
+        if group is None:
+            if order:
+                pol, pod = order.port_of_loading, order.port_of_discharge
+                title = f"{pol.name if pol else '—'} → {pod.name if pod else '—'}"
+                sort_key = (0 if port_letter(pol) == "V" else 1, title)
+                group_voyages = [
+                    v for v in voyages
+                    if v.departure_port_id == order.pol_id and v.destination_port_id == order.pod_id
+                ]
+            else:
+                title, sort_key, group_voyages = "Без заявки", (2, ""), []
+            group = groups[key] = {
+                "key": key, "title": title, "sort": sort_key,
+                "containers": [], "voyages": group_voyages,
+            }
+        group["containers"].append(con)
+    return sorted(groups.values(), key=lambda g: g["sort"])
+
+
 async def render_containers_list(
     request: Request,
     db: AsyncSession,
     view: str = "active",
     report: Optional[dict] = None,
+    direction: str = "",
 ):
-    """Список контейнеров. view: arrival — ждут приёма на терминал, active — свободные (не в рейсе),
-    planned — распланированные, cancelled — отменённые, all — все."""
+    """Список контейнеров, сгруппированный по направлениям.
+
+    view: arrival — ждут приёма на терминал, active — свободные (не в рейсе),
+    planned — распланированные, cancelled — отменённые, all — все.
+    direction: ключ направления («pol_id-pod_id» / «none») — показать только его; пусто — все.
+    """
     if view not in CONTAINER_VIEWS:
         view = "active"
     db.expire_all()
 
-    query = (
-        select(Container)
-            .options(
-                joinedload(Container.equipment),
-                joinedload(Container.voyage),
-                joinedload(Container.order)
-                    .joinedload(CargoOrder.owner)
-                    .joinedload(User.company)
-            )
-            .order_by(Container.id.desc())
-    )
+    query = select(Container).options(*ROW_OPTIONS).order_by(Container.id.desc())
     if view == "arrival":
         query = query.join(CargoOrder, Container.order_id == CargoOrder.id).where(
             Container.voyage_id.is_(None),
@@ -88,7 +121,7 @@ async def render_containers_list(
         query = query.where(Container.is_cancelled == True)
 
     result = await db.execute(query)
-    containers = result.scalars().all()
+    containers = result.scalars().unique().all()
 
     # Рейсы для группового переноса: предстоящие и недавно ушедшие
     voyages_result = await db.execute(
@@ -103,10 +136,22 @@ async def render_containers_list(
     )
     voyages = voyages_result.scalars().all()
 
+    all_groups = group_by_direction(containers, voyages)
+    # Фильтр: список направлений строится по всем контейнерам вкладки, показывается выбранное
+    directions = [(g["key"], g["title"], len(g["containers"])) for g in all_groups]
+    groups = [g for g in all_groups if g["key"] == direction] if direction else all_groups
+
     return templates.TemplateResponse(
         name="containers/containers_list.html",
         request=request,
-        context={"containers": containers, "view": view, "voyages": voyages, "report": report},
+        context={
+            "groups": groups,
+            "directions": directions,
+            "direction": direction,
+            "total": sum(len(g["containers"]) for g in groups),
+            "view": view,
+            "report": report,
+        },
     )
 
 
@@ -114,6 +159,7 @@ async def render_containers_list(
 async def list_containers(
     request: Request,
     view: str = "active",
+    direction: str = "",
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -123,7 +169,7 @@ async def list_containers(
     """
     # Проверяем заголовок HTMX
     if request.headers.get("HX-Request"):
-        return await render_containers_list(request, db, view=view)
+        return await render_containers_list(request, db, view=view, direction=direction)
 
     return templates.TemplateResponse(name="containers/containers_page.html", request=request, context={})
 
@@ -135,16 +181,24 @@ async def assign_voyage(
     container_ids: list[int] = Form([]),
     bl_mode: str = Form(BL_MODE_PER_CONTAINER),
     view: str = Form("active"),
+    direction: str = Form(""),
     db: AsyncSession = Depends(get_db)
 ):
-    """Групповой перенос выбранных контейнеров в рейс с выдачей номеров коносаментов."""
+    """Групповой перенос выбранных контейнеров в рейс с выдачей номеров коносаментов.
+
+    Здесь контейнер с другим маршрутом заявки не ставится (пропускается): панель каждого блока
+    предлагает только рейсы своего направления. Осознанно поставить в рейс другого маршрута
+    можно со страницы рейса («Показать все маршруты»), с подтверждением.
+    """
     if bl_mode not in (BL_MODE_PER_CONTAINER, BL_MODE_PER_ORDER):
         bl_mode = BL_MODE_PER_CONTAINER
     if not voyage_id:
         report = {"assigned": 0, "skipped": [], "warnings": [], "error": "Выберите рейс"}
     else:
-        report = await assign_containers_to_voyage(db, voyage_id, container_ids, bl_mode)
-    return await render_containers_list(request, db, view=view, report=report)
+        report = await assign_containers_to_voyage(
+            db, voyage_id, container_ids, bl_mode, route_policy=ROUTE_SKIP,
+        )
+    return await render_containers_list(request, db, view=view, report=report, direction=direction)
 
 
 @router.post("/arrival", response_class=HTMLResponse)
@@ -153,12 +207,13 @@ async def confirm_arrival_bulk(
     container_ids: list[int] = Form([]),
     arrived_at: Optional[str] = Form(None),
     view: str = Form("arrival"),
+    direction: str = Form(""),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
     """Групповое подтверждение поступления выбранных контейнеров на терминал."""
     report = await confirm_arrival(db, container_ids, parse_date(arrived_at), current_user.id)
-    return await render_containers_list(request, db, view=view, report=report)
+    return await render_containers_list(request, db, view=view, report=report, direction=direction)
 
 
 async def _render_arrival(request: Request, db: AsyncSession, container_id: int, row: bool, error: Optional[str]):

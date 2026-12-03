@@ -71,6 +71,45 @@
 
     {% include "partials/assign_report.html" %}
 
+    {% if report and report.confirm_route %}
+    {% set cr = report.confirm_route %}
+    <!-- Подтверждение: у части выбранных контейнеров маршрут заявки не совпадает с рейсом -->
+    <div class="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-sm space-y-3">
+        <div class="font-semibold">
+            ⚠️ Маршрут заявки не совпадает с маршрутом рейса
+            ({{ voyage.departure_port.name }} → {{ voyage.destination_port.name }}) у {{ cr['items']|length }} конт.
+            Ничего не поставлено.
+        </div>
+        <ul class="list-disc list-inside text-xs space-y-0.5">
+            {% for line in cr['items'] %}<li>{{ line }}</li>{% endfor %}
+        </ul>
+        <div class="flex flex-wrap items-center gap-3">
+            <form hx-post="/voyages/{{ voyage.id }}/containers" hx-target="#main-content"
+                  hx-confirm="Поставить в рейс и контейнеры с другим маршрутом заявки?">
+                <input type="hidden" name="show_all" value="{{ 'true' if show_all else 'false' }}">
+                <input type="hidden" name="bl_mode" value="{{ cr.bl_mode }}">
+                <input type="hidden" name="allow_route_mismatch" value="true">
+                {% for cid in cr.ids_all %}<input type="hidden" name="container_ids" value="{{ cid }}">{% endfor %}
+                <button type="submit" class="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold cursor-pointer transition">
+                    Всё равно поставить все
+                </button>
+            </form>
+            {% if cr.ids_match %}
+            <form hx-post="/voyages/{{ voyage.id }}/containers" hx-target="#main-content">
+                <input type="hidden" name="show_all" value="{{ 'true' if show_all else 'false' }}">
+                <input type="hidden" name="bl_mode" value="{{ cr.bl_mode }}">
+                {% for cid in cr.ids_match %}<input type="hidden" name="container_ids" value="{{ cid }}">{% endfor %}
+                <button type="submit" class="px-4 py-1.5 bg-white border border-amber-400 hover:bg-amber-100 rounded-lg font-semibold cursor-pointer transition">
+                    Поставить только совпадающие
+                </button>
+            </form>
+            {% endif %}
+            <button hx-get="/voyages/{{ voyage.id }}/containers{{ '?show_all=true' if show_all else '' }}" hx-target="#main-content"
+                    class="text-blue-600 hover:underline cursor-pointer">Отмена</button>
+        </div>
+    </div>
+    {% endif %}
+
     <!-- Контейнеры в рейсе -->
     <div class="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
         <div class="px-4 py-3 bg-gray-800 text-white font-bold flex items-center justify-between">

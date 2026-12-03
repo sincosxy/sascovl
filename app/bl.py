@@ -267,15 +267,39 @@ def missing_for_voyage(con: Container) -> list[str]:
     return missing
 
 
+ROUTE_CONFIRM = "confirm"   # чужой маршрут: ничего не ставить, вернуть список на подтверждение
+ROUTE_SKIP = "skip"         # чужой маршрут: пропустить такие контейнеры
+ROUTE_ALLOW = "allow"       # чужой маршрут: оператор подтвердил — ставить с предупреждением
+
+
+def route_matches(order: Optional[CargoOrder], voyage: Voyage) -> bool:
+    return bool(order) and order.pol_id == voyage.departure_port_id and order.pod_id == voyage.destination_port_id
+
+
+def route_title(order: Optional[CargoOrder]) -> str:
+    """«Владивосток → Корсаков» по заявке (нужны загруженные port_of_loading / port_of_discharge)."""
+    if not order:
+        return "без заявки"
+    pol = order.port_of_loading.name if order.port_of_loading else "—"
+    pod = order.port_of_discharge.name if order.port_of_discharge else "—"
+    return f"{pol} → {pod}"
+
+
 async def assign_containers_to_voyage(
     db: AsyncSession,
     voyage_id: int,
     container_ids: list[int],
     bl_mode: str = BL_MODE_PER_CONTAINER,
+    route_policy: str = ROUTE_CONFIRM,
 ) -> dict:
     """Ставит контейнеры в рейс и присваивает им номера коносаментов.
 
-    Возвращает {"assigned": n, "skipped": [...], "warnings": [...], "error": str|None}.
+    route_policy — что делать с контейнерами, у которых маршрут заявки не совпадает с рейсом
+    (ROUTE_CONFIRM / ROUTE_SKIP / ROUTE_ALLOW). При ROUTE_CONFIRM и хотя бы одном несовпадении
+    ничего не меняется, а в report["confirm_route"] возвращается список на подтверждение:
+    {"items": [строки], "ids_all": [...], "ids_match": [...]}.
+
+    Возвращает {"assigned": n, "skipped": [...], "warnings": [...], "error": str|None[, "confirm_route"]}.
     Коммит делает сама.
     """
     report = {"assigned": 0, "skipped": [], "warnings": [], "error": None}
@@ -301,11 +325,60 @@ async def assign_containers_to_voyage(
 
     result = await db.execute(
         select(Container)
-        .options(joinedload(Container.order))
+        .options(
+            joinedload(Container.order).options(
+                joinedload(CargoOrder.port_of_loading),
+                joinedload(CargoOrder.port_of_discharge),
+            )
+        )
         .where(Container.id.in_(container_ids))
         .order_by(Container.order_id, Container.id)
     )
     containers = result.scalars().all()
+
+    # Отбираем контейнеры, которые вообще можно поставить в рейс
+    eligible = []
+    for con in containers:
+        label = (con.container_number or "").strip() or f"ID {con.id}"
+        order = con.order
+        if con.is_cancelled:
+            report["skipped"].append(f"{label}: отменён")
+            continue
+        if con.voyage_id is not None:
+            report["skipped"].append(f"{label}: уже стоит в рейсе")
+            continue
+        if not order or not order.is_valid or order.status == "draft":
+            report["skipped"].append(f"{label}: заявка не подтверждена или отменена")
+            continue
+        missing = missing_for_voyage(con)
+        if missing:
+            report["skipped"].append(f"{label}: не хватает — {', '.join(missing)}")
+            continue
+        eligible.append((con, label))
+
+    # Маршрут заявки против маршрута рейса
+    mismatched = [(con, label) for con, label in eligible if not route_matches(con.order, voyage)]
+    if mismatched:
+        lines = [f"{label} — заявка №{con.order.id}, {route_title(con.order)}" for con, label in mismatched]
+        if route_policy == ROUTE_CONFIRM:
+            bad_ids = {con.id for con, _ in mismatched}
+            await db.rollback()  # снимаем блокировку рейса, ничего не меняем (после него объекты устаревают)
+            return {
+                "assigned": 0, "skipped": [], "warnings": [], "error": None,
+                "confirm_route": {
+                    "items": lines,
+                    "ids_all": list(container_ids),
+                    "ids_match": [i for i in container_ids if i not in bad_ids],
+                    "bl_mode": bl_mode,
+                },
+            }
+        if route_policy == ROUTE_SKIP:
+            report["skipped"].extend(f"{line}: маршрут не совпадает с рейсом" for line in lines)
+            eligible = [(con, label) for con, label in eligible if route_matches(con.order, voyage)]
+        else:
+            report["warnings"].append(
+                "Поставлены в рейс с другим маршрутом заявки: " + "; ".join(lines) + "."
+            )
 
     result = await db.execute(
         select(Container.order_id, Container.bl_number).where(Container.voyage_id == voyage_id)
@@ -322,28 +395,8 @@ async def assign_containers_to_voyage(
     # Для режима «один коносамент на заявку»: уже выданные в этом рейсе номера
     order_bl = {order_id: bl for order_id, bl in in_voyage if bl and order_id}
 
-    route_mismatch = 0
-    for con in containers:
-        label = (con.container_number or "").strip() or f"ID {con.id}"
+    for con, label in eligible:
         order = con.order
-        if con.is_cancelled:
-            report["skipped"].append(f"{label}: отменён")
-            continue
-        if con.voyage_id is not None:
-            report["skipped"].append(f"{label}: уже стоит в рейсе")
-            continue
-        if not order or not order.is_valid or order.status == "draft":
-            report["skipped"].append(f"{label}: заявка не подтверждена или отменена")
-            continue
-
-        missing = missing_for_voyage(con)
-        if missing:
-            report["skipped"].append(f"{label}: не хватает — {', '.join(missing)}")
-            continue
-
-        if order.pol_id != voyage.departure_port_id or order.pod_id != voyage.destination_port_id:
-            route_mismatch += 1
-
         con.voyage_id = voyage.id
         if prefix:
             if bl_mode == BL_MODE_PER_ORDER and con.order_id in order_bl:
@@ -360,12 +413,7 @@ async def assign_containers_to_voyage(
             + (f"Номер коносамента: {con.bl_number}." if con.bl_number else "Номер коносамента будет присвоен позже.")
         )
 
-    if route_mismatch:
-        report["warnings"].append(
-            f"У {route_mismatch} конт. маршрут заявки не совпадает с маршрутом рейса — проверьте."
-        )
-
-    await sync_order_status(db, {con.order_id for con in containers if con.voyage_id == voyage.id})
+    await sync_order_status(db, {con.order_id for con, _ in eligible})
     await db.commit()
     return report
 

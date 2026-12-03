@@ -29,7 +29,7 @@ templates.env.filters["vlad_time"] = format_vladivostok_time
 
 from app.bl import (
     missing_for_voyage, assign_containers_to_voyage, sync_order_status, remove_container_from_voyage, bl_prefix,
-    BL_MODE_PER_CONTAINER, BL_MODE_PER_ORDER,
+    BL_MODE_PER_CONTAINER, BL_MODE_PER_ORDER, ROUTE_ALLOW, ROUTE_CONFIRM,
 )
 
 templates.env.globals["missing_for_voyage"] = missing_for_voyage
@@ -543,12 +543,20 @@ async def add_containers_to_voyage(
     container_ids: list[int] = Form([]),
     bl_mode: str = Form(BL_MODE_PER_CONTAINER),
     show_all: bool = Form(False),
+    allow_route_mismatch: bool = Form(False),
     db: AsyncSession = Depends(get_db),
 ):
-    """Групповая постановка выбранных контейнеров в рейс с выдачей номеров коносаментов."""
+    """Групповая постановка выбранных контейнеров в рейс с выдачей номеров коносаментов.
+
+    Контейнеры с другим маршрутом заявки ставятся только после подтверждения оператора
+    (повторная отправка с allow_route_mismatch=true).
+    """
     if bl_mode not in (BL_MODE_PER_CONTAINER, BL_MODE_PER_ORDER):
         bl_mode = BL_MODE_PER_CONTAINER
-    report = await assign_containers_to_voyage(db, voyage_id, container_ids, bl_mode)
+    report = await assign_containers_to_voyage(
+        db, voyage_id, container_ids, bl_mode,
+        route_policy=ROUTE_ALLOW if allow_route_mismatch else ROUTE_CONFIRM,
+    )
     return await render_voyage_containers(request, voyage_id, db, show_all=show_all, report=report)
 
 
